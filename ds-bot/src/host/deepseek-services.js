@@ -1,9 +1,10 @@
 // DeepSeek's document and speech services (api.deepseek.com/v1/tools/{ocr,asr,tts}):
 // an optional OCR tool for every Bot, a speech-to-text provider for DSH's voice input,
 // and speech synthesis for the voice chat's own reading. These are paid calls on the
-// official endpoint only, billed on the user's DeepSeek API key — never the account
-// sign-in — and each is off until the user turns it on or selects it.
+// official endpoint. Chat images prefer account sign-in; explicit tools use an API key.
 // https://api-docs.deepseek.com/guides/ocr.md /asr.md /tts.md
+import { setTimeout as delay } from 'node:timers/promises'
+import { CHAT_OCR_ATTEMPT_MS } from './constants.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
@@ -32,6 +33,51 @@ const TTS_BILLED_MAX = 10_000
 const TTS_BODY_MAX = 60 * 1024
 const TTS_MAX_BYTES = 40 * 1024 * 1024
 const TTS_TIMEOUT_MS = 300_000
+const OCR_PATH = '/v1/tools/ocr'
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/tiff'])
+const waiting = new Set()
+let available = 8
+
+// One FIFO for document and chat OCR across installations in this process.
+async function withOcrSlot(signal, run) {
+  signal.throwIfAborted()
+  if (available > 0) available -= 1
+  else await new Promise((resolve, reject) => {
+    const take = () => {
+      signal.removeEventListener('abort', cancel)
+      resolve()
+    }
+    const cancel = () => {
+      waiting.delete(take)
+      reject(signal.reason)
+    }
+    waiting.add(take)
+    signal.addEventListener('abort', cancel, { once: true })
+  })
+  try {
+    signal.throwIfAborted()
+    return await run()
+  } finally {
+    const next = waiting.values().next().value
+    if (next) {
+      waiting.delete(next)
+      next()
+    } else available += 1
+  }
+}
+
+// Credential services and model discovery may not themselves accept a signal.
+export async function withinOcrBudget(signal, run) {
+  signal.throwIfAborted()
+  let cancel
+  const stopped = new Promise((_, reject) => {
+    cancel = () => reject(signal.reason)
+    signal.addEventListener('abort', cancel, { once: true })
+  })
+  try { return await Promise.race([run(), stopped]) }
+  finally { signal.removeEventListener('abort', cancel) }
+}
+
 // The recognized text goes into the tool result up to this length; past it the whole
 // result also lands in a file next to the Session's work, which the model then reads.
 const OCR_INLINE_MAX = 8_000
@@ -155,10 +201,11 @@ export function install(rt) {
   // are refused outright — the key must never leave api.deepseek.com.
   const lifetime = new AbortController()
   ctx.effect(() => () => { lifetime.abort(new Error('ds-bot stopped')) }, 'ds-bot: deepseek services')
-  async function requestService(path, init = {}, { timeoutMs, signal } = {}) {
+  async function requestService(path, init = {}, { timeoutMs, signal, auth } = {}) {
     lifetime.signal.throwIfAborted()
     signal?.throwIfAborted?.()
-    const key = await resolveKey()
+    const headers = auth ?? { authorization: `Bearer ${await resolveKey()}` }
+    signal?.throwIfAborted()
     const deadline = new AbortController()
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => deadline.abort(new Error('DeepSeek did not answer in time')), timeoutMs)
     timer?.unref?.()
@@ -167,7 +214,7 @@ export function install(rt) {
     try {
       response = await fetch(`${OFFICIAL_ORIGIN}${path}`, {
         ...init,
-        headers: { authorization: `Bearer ${key}`, ...init.headers },
+        headers: { ...headers, ...init.headers },
         signal: combined,
         redirect: 'error',
       })
@@ -175,6 +222,7 @@ export function install(rt) {
       // A network, abort or redirect failure never returns a call object, so its
       // timer is cleared here rather than by call.done().
       clearTimeout(timer)
+      if (path === OCR_PATH && !combined.aborted) throw Object.assign(new Error('DeepSeek OCR transport failed'), { transport: true })
       throw error
     }
     // The abort reason of a combined signal is the caller's or the deadline's;
@@ -224,7 +272,7 @@ export function install(rt) {
   async function jsonResult(call, what, status, maxBytes = 16 * 1024 * 1024) {
     if (!status.ok) {
       call.done()
-      throw refused(`${what} failed (HTTP ${status.status})${statusDetail(status.status)}`)
+      throw Object.assign(refused(`${what} failed (HTTP ${status.status})${statusDetail(status.status)}`), { status: status.status, retryAfter: status.headers?.get?.('retry-after') })
     }
     try {
       const text = await call.read(maxBytes)
@@ -565,6 +613,49 @@ export function install(rt) {
     }
   }
 
+  async function ocrPages(bytes, mediaType, name, purpose, signal, auth) {
+    const form = new FormData()
+    form.append('purpose', purpose)
+    form.append('file', new Blob([bytes], { type: mediaType }), name)
+    const call = await requestService(OCR_PATH, { method: 'POST', body: form }, { signal, auth })
+    return jsonResult(call, 'Document recognition', call.response)
+  }
+
+  async function recognizeImage(bytes, mediaType, name, { signal, deadline, onRateLimit }) {
+    if (!IMAGE_TYPES.has(mediaType) || !(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > OCR_MAX_BYTES) {
+      rt.warn('ds-bot: unsupported image type or size for DeepSeek OCR')
+      return null
+    }
+    const budget = AbortSignal.any([signal, lifetime.signal])
+    return withOcrSlot(budget, async () => {
+      const account = ctx.get?.('deepseekAccount')
+      const token = await withinOcrBudget(budget, () => account?.resolveToken(OFFICIAL_ORIGIN + OCR_PATH))
+      const auth = token ? { 'x-dsh-auth-token': token } : { authorization: `Bearer ${await withinOcrBudget(budget, resolveKey)}` }
+      for (let attempt = 0; ; attempt++) {
+        const request = AbortSignal.any([budget, AbortSignal.timeout(CHAT_OCR_ATTEMPT_MS)])
+        try {
+          const body = await withinOcrBudget(request, () => ocrPages(bytes, mediaType, name || 'image', 'text_recognition', request, auth))
+          if (!Array.isArray(body.pages) || !body.pages.length || body.pages.some(page => typeof page?.text !== 'string' || page.finish_reason === 'length')) return null
+          const text = body.pages.map(page => page.text
+            .replace(/<[｜|]box[｜|]>[\s\S]*?<[｜|]\/box[｜|]>/g, '')
+            .replace(/<[｜|]\/?ref[｜|]>/g, '')
+            .trim()).join('\n\n').trim()
+          const compact = text.replace(/[\s\p{White_Space}]/gu, '')
+          if (!/^.{20}/u.test(compact) || !/[\p{L}\p{N}]/u.test(compact)) return null
+          return { text, model: 'DeepSeek OCR' }
+        } catch (error) {
+          if (error.status === 401 && token) await withinOcrBudget(budget, () => account.rejectToken(token))
+          if (error.status === 429) onRateLimit?.()
+          const retry = error.status === 429 || error.status >= 500 || error.transport === true || error instanceof TypeError
+          if (request.aborted || !retry || attempt || deadline - Date.now() < 30_000) return null
+          const after = error.retryAfter === null || error.retryAfter === undefined ? NaN : Number(error.retryAfter) * 1000
+          const wait = error.status === 429 && after >= 0 && after <= 5000 ? after : 1500
+          await delay(wait, undefined, { signal: budget })
+        }
+      }
+    }).catch(() => null)
+  }
+
   async function ocrDocument(args, exec) {
     const prefs = servicePrefs(rt)
     if (prefs.ocr !== true) throw unavailable('DeepSeek document recognition is off. Ask the user to turn it on in DS Bot settings.')
@@ -576,11 +667,8 @@ export function install(rt) {
     const callerBot = callerBotId !== undefined && typeof rt.botOf === 'function' ? rt.botOf(callerBotId) : undefined
     const isPrivateBot = callerBot?.private === true
     const input = await inputBytes(exec, args)
-    const form = new FormData()
-    form.append('purpose', purpose)
-    form.append('file', new Blob([input.bytes], { type: input.mediaType }), input.name)
-    const call = await requestService('/v1/tools/ocr', { method: 'POST', body: form }, { timeoutMs: OCR_TIMEOUT_MS, signal: exec.signal })
-    const body = await jsonResult(call, 'Document recognition', call.response)
+    const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(OCR_TIMEOUT_MS), ...(exec.signal ? [exec.signal] : [])])
+    const body = await withOcrSlot(signal, () => withinOcrBudget(signal, () => ocrPages(input.bytes, input.mediaType, input.name, purpose, signal)))
     const pages = Array.isArray(body.pages) ? body.pages : []
     const count = typeof body.page_count === 'number' ? body.page_count : pages.length
     if (pages.length === 0) throw refused('Document recognition returned no pages')
@@ -731,5 +819,5 @@ export function install(rt) {
     void Promise.resolve(rt.load?.()).then(() => { syncOcrTool() }).catch(() => {})
   })
 
-  Object.assign(rt, { servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), syncDeepseekTools: syncOcrTool })
+  Object.assign(rt, { chatOcrLifetime: lifetime.signal, recognizeImage, servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), syncDeepseekTools: syncOcrTool })
 }

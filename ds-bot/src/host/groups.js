@@ -489,7 +489,7 @@ export function install(rt) {
   function dropGroupLines(roomId) {
     backfilled.delete(roomId)
     laterPosts.delete(roomId)
-    stoppedFinishing.delete(roomId)
+    waitingForMessage.delete(roomId)
     for (const [key, batch] of Object.entries(batches())) {
       if (batch.roomId !== roomId) continue
       wakingBatches.delete(key)
@@ -1991,27 +1991,55 @@ export function install(rt) {
   // Stops the round running in a group, with the member turns it started.
   // A round still finishing is stopped too: what waits on it then waits for the group's
   // next message instead of starting.
-  const stoppedFinishing = new Set()
+  const waitingForMessage = new Set()
+  const relayAnchors = new WeakMap()
+  function handOff(room, agent) {
+    const waiting = waitingForMessage.delete(room.id)
+    const later = laterPosts.get(room.id) ?? []
+    if (!waiting && !disposed && later.length > 0 && rt.roomOf(room.id) === room) {
+      laterPosts.delete(room.id)
+      startRound(room, later, agent, undefined, relayAnchors.get(later.at(-1)))
+    } else if (!disposed) {
+      void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
+    }
+  }
   rt.stopRoomRound = (roomId) => {
     const round = runningRound(roomId)
+    if (round === undefined && !finalizing.has(roomId)) return false
+    waitingForMessage.add(roomId)
+    // Relays already waiting for startup precede anything sent after the stop.
+    if (round?.starting && round.pending.size > 0) {
+      laterPosts.set(roomId, [...(laterPosts.get(roomId) ?? []), ...[...round.pending].flat()])
+      round.pending.clear()
+    }
     round?.abort.abort()
-    if (finalizing.has(roomId)) stoppedFinishing.add(roomId)
-    return round !== undefined || finalizing.has(roomId)
+    return true
   }
   // A call that comes in while a round runs joins it: the user's messages are answered in
   // it, a Bot's post calls its members in it. A goal post, a greeting, a message with
   // images or chat references, or anything while the greeting round runs, opens the next
   // round instead.
-  async function joinRound(room, running, posts, agent) {
-    const round = running.starting ? await running.ready : running
-    if (round === undefined) {
-      const current = runningRound(room.id)
-      if (current !== undefined) return joinRound(room, current, posts, agent)
-      if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
-      else startRound(room, posts, agent ?? await rt.resolveAgent(rt.sessionOfRoom(room)))
+  async function joinRound(room, posts, agent, key, anchor) {
+    for (const post of posts) relayAnchors.set(post, anchor)
+    let round = runningRound(room.id)
+    // An aborted holder can release the room on the next microtask. Queue before
+    // yielding to it. After any wait, route against the owner that exists now.
+    while (round?.starting && !round.abort.signal.aborted) {
+      if (posts.length === 0) return
+      round.pending.add(posts)
+      await round.ready
+      if (!round.pending.delete(posts)) return
+      round = runningRound(room.id)
+    }
+    if (round === undefined && !finalizing.has(room.id)) {
+      const left = laterPosts.get(room.id) ?? []
+      // A duplicate relay with an empty inbox cannot resume posts held by a stop.
+      if (left.length > 0 && posts.length === 0) return
+      laterPosts.delete(room.id)
+      startRound(room, [...left, ...posts], agent, key, anchor)
       return
     }
-    if (round.closed || round.abort?.signal.aborted) {
+    if (round === undefined || round.closed || round.abort?.signal.aborted) {
       laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
       return
     }
@@ -2063,14 +2091,17 @@ export function install(rt) {
   function startRound(room, queued, agent, key = randomUUID(), anchor) {
     const controller = new AbortController()
     // Taken at once, so a call that comes in while this one sets up joins it.
-    const holder = { roomId: room.id, slots: [], starting: true, abort: controller, ...(anchor !== undefined ? { anchor } : {}) }
+    const holder = { roomId: room.id, slots: [], starting: true, pending: new Set(), abort: controller, ...(anchor !== undefined ? { anchor } : {}) }
     holder.ready = new Promise((resolve) => { holder.settle = resolve })
     rt.roomProgress.set(key, holder)
     const run = runRoundFrom(room, queued, agent, key, controller.signal, holder)
       .catch(error => rt.warn('ds-bot: group round in %s failed: %s', room.name, error))
       .finally(() => {
-        holder.settle(undefined)
-        if (rt.roomProgress.get(key) === holder) rt.roomProgress.delete(key)
+        holder.settle()
+        if (rt.roomProgress.get(key) === holder) {
+          rt.roomProgress.delete(key)
+          if (controller.signal.aborted) handOff(room, agent)
+        }
       })
     const runs = roundRuns.get(room.id) ?? new Set()
     runs.add(run)
@@ -2109,7 +2140,15 @@ export function install(rt) {
     for (const post of posts.filter(item => !item.kickoff && !event(item) && item.logged === undefined)) {
       // Image readings go into the log only; `@` names are picked from what the user typed.
       // Images and files stay with their line and reach each member the line is shown to.
-      const readings = post.images === undefined ? [] : await rt.imagesForGroup(post.images, rt.sessionOfRoom(room))
+      let readings = []
+      if (post.images !== undefined && !signal.aborted) {
+        try {
+          readings = await rt.imagesForGroup(post.images, rt.sessionOfRoom(room), signal)
+        } catch (error) {
+          // The relay already took the entire batch out of the inbox. Keep logging its originals.
+          if (!signal.aborted) throw error
+        }
+      }
       const text = [post.text, ...readings, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
       const who = post.botId ? rt.botOf(post.botId)?.name ?? post.name ?? 'Bot' : 'User'
       say(room, {
@@ -2134,8 +2173,14 @@ export function install(rt) {
     if (hasUserPost) {
       const roomIm = rt.captureImOrigin?.(rt.sessionOfRoom(room))
       for (const post of userPosts) noteRoomUserOrigin(room, post.via !== undefined ? roomIm : undefined)
-      rt.goalUserMessage?.(room.id)
     }
+    if (signal.aborted) {
+      for (const post of posts) if (post.batchEnd) closeBatch(post.batch)
+      rt.ledger.append(bookOf(room.id), { event: 'round', from: startSeq, to: room.seq, passed: [], failed: [], stopped: true, time: Date.now() })
+      holder.settle() // Wake relays already waiting on startup before the holder releases the room.
+      return
+    }
+    if (hasUserPost) rt.goalUserMessage?.(room.id)
     // An event post, and a member post that calls nobody, never pick the speakers
     // over a message queued with them. A post whose members an earlier round already
     // called (`called`) picks none.
@@ -2297,7 +2342,7 @@ export function install(rt) {
     for (const post of posts) if (post.batchEnd) closeBatch(post.batch)
     releaseParked(room, round)
     rt.roomProgress.set(key, round)
-    holder.settle(round)
+    holder.settle()
     try {
       await runRound(room, round, signal, agent)
     } catch (error) {
@@ -2329,14 +2374,7 @@ export function install(rt) {
       // What came in while it ran or while it finished opens the next round, in the same
       // step that frees the group. After a stop it waits for the group's next message.
       finalizing.delete(room.id)
-      const later = laterPosts.get(room.id) ?? []
-      const stopped = stoppedFinishing.delete(room.id)
-      if (!signal.aborted && !stopped && !disposed && later.length > 0 && rt.roomOf(room.id) === room) {
-        laterPosts.delete(room.id)
-        startRound(room, later, agent)
-      } else if (!disposed) {
-        void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
-      }
+      handOff(room, agent)
     }
   }
 
@@ -2356,20 +2394,13 @@ export function install(rt) {
       // Session folds into one turn are not lost.
       const queued = rt.roomInbox.get(room.id) ?? []
       rt.roomInbox.delete(room.id)
+      if (queued.length > 0) waitingForMessage.delete(room.id)
       // The chat shows this call's rows from here to the next call's.
       const from = Math.min(room.seq + 1, ...queued.map(post => post.logged).filter(seq => typeof seq === 'number'))
       // Its own id: two calls with nothing said between them start at the same seq.
       const anchor = randomUUID()
       rt.ledger.append(bookOf(room.id), { event: 'anchor', id: anchor, from, time: Date.now() })
-      const running = runningRound(room.id)
-      if (running !== undefined) await joinRound(room, running, queued, exec.agent)
-      else if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...queued])
-      else {
-        // What a stopped round left waiting goes first.
-        const left = laterPosts.get(room.id) ?? []
-        laterPosts.delete(room.id)
-        startRound(room, [...left, ...queued], exec.agent, exec.callId, anchor)
-      }
+      await joinRound(room, queued, exec.agent, exec.callId, anchor)
       exec.concludeTurn?.()
       return JSON.stringify({ from, anchor })
     },

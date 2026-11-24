@@ -16,7 +16,9 @@ export const OCR_PROMPT = [
   'Reply with only that. If there is no text, reply with only the "Image:" line.',
 ].join(' ')
 export const OCR_TIMEOUT_MS = 120_000
-export const OCR_RETRY_MS = 120_000
+export const CHAT_OCR_TOTAL_MS = 55_000
+export const CHAT_OCR_ATTEMPT_MS = 25_000
+export const OCR_RETRY_MS = 15_000
 export const OCR_CACHE_MAX = 500
 export const MAX_AVATAR_IMAGE = 160_000
 export const ROUTE = '/api/bot'

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -1123,6 +1124,186 @@ test('one press stops the group\'s round and every member at work there, and not
   assert.deepEqual(logLines(host).map(line => [line.who, line.kind]), [['User', undefined], ['Chief', 'stopped'], ['Writer', 'stopped']])
   assert.deepEqual([...kinds(first()), ...kinds(after())].filter(([kind]) => kind === 'stopped'), [['stopped', 'Chief'], ['stopped', 'Writer']])
 })
+
+for (const path of ['official HTTP', 'vision fallback']) {
+  test(`stop-room-work aborts ${path} during group_relay and saves each original once`, async t => {
+    const attachments = fakeAttachments()
+    const host = await start(t, undefined, { attachments, deepseekAccount: { resolveToken: async () => 'fixture' } })
+    const image = await attachments.saveImage({ data: Uint8Array.of(1), mediaType: 'image/png', width: 1, height: 1 })
+    const other = await attachments.saveImage({ data: Uint8Array.of(2), mediaType: 'image/png', width: 1, height: 1 })
+    const file = await attachments.saveFile({ data: Uint8Array.of(3), name: 'note.txt' })
+    const fetch = globalThis.fetch
+    let requests = 0
+    let httpSignal, visionSignal, socketClosed = false
+    const server = createServer((req, res) => {
+      requests++
+      req.resume()
+      if (path === 'official HTTP') res.on('close', () => { socketClosed = true })
+      else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ pages: [{ text: '# 1' }] }))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => { server.closeAllConnections(); server.close() })
+    t.mock.method(globalThis, 'fetch', (url, init) => {
+      assert.equal(String(url), 'https://api.deepseek.com/v1/tools/ocr')
+      httpSignal = init.signal
+      return fetch(`http://127.0.0.1:${server.address().port}`, init)
+    })
+    rt.catalog = async () => [{ ref: 'vision/model', input: ['image'] }]
+    host.ctx.llm.stream = async function* ({ signal }) {
+      visionSignal = signal
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      yield { type: 'finish', reason: { kind: 'aborted' } }
+    }
+
+    rt.logRoom(rt.roomOf('r1'), { who: 'User', text: 'logged', session: true })
+    rt.roomInbox.set('r1', [{ text: 'logged', logged: 1 }])
+    host.emit('r1', 'user/message', host.say('before image'))
+    for (const [text, attachment] of [['@Writer image', image], ['@Tester later', other]]) {
+      const message = host.say(text)
+      message.content.push({ type: 'image', attachment }, { type: 'file', attachment: file })
+      host.emit('r1', 'user/message', message)
+    }
+    const { anchor } = JSON.parse(await host.tool('group_relay', {}, 'r1', { callId: 'images' }))
+    assert.ok(anchor)
+    await until(() => path === 'official HTTP' ? requests === 1 : visionSignal !== undefined)
+    assert.equal(rt.roomActive('r1'), true)
+    assert.equal((await host.call('stop-room-work', { roomId: 'r1' })).value, true)
+    await until(() => !rt.roomActive('r1') && (path === 'vision fallback' || socketClosed))
+    assert.equal(path === 'official HTTP' ? httpSignal.aborted : visionSignal.aborted, true)
+    if (path === 'official HTTP') assert.equal(visionSignal, undefined)
+    assert.equal(requests, 1)
+    assert.deepEqual(['ga', 'gb', 'gc'].map(id => host.agentOf(id).calls.length), [0, 0, 0])
+
+    const originals = ['logged', 'before image', '@Writer image', '@Tester later']
+    const checkRows = rows => {
+      assert.deepEqual(rows.map(row => row.text.split('\n')[0]), originals)
+      assert.deepEqual(rows.slice(2).map(row => [row.images, row.files]), [[[image], [file]], [[other], [file]]])
+    }
+    checkRows(logLines(host))
+    await rt.ledger.flush('group-r1')
+    const records = readFileSync(join(host.home, 'ledger/group-r1.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    checkRows(records.filter(row => row.seq !== undefined))
+    assert.equal(records.at(-1).stopped, true)
+    const next = host.round('next', host.say('@Writer next'))
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.finish('gb', 'done')
+    await settle(() => next() !== undefined)
+    assert.deepEqual(next().replies.map(row => row.text), ['done'])
+    assert.deepEqual(logLines(host).map(row => row.text.split('\n')[0]), [...originals, '@Writer next', 'done'])
+  })
+}
+
+for (const duplicate of [false, true]) {
+  test(`the first relay after stop takes over a pending original save (duplicate relay: ${duplicate})`, async t => {
+    const host = await start(t)
+    const relay = callId => host.tool('group_relay', {}, 'r1', { callId })
+    const gate = Promise.withResolvers()
+    const save = rt.save
+    const pausedSave = t.mock.method(rt, 'save', async () => { await gate.promise; return save() }, { times: 1 })
+    host.emit('r1', 'user/message', host.say('@Tester original'))
+    await relay('original')
+    assert.equal(pausedSave.mock.callCount(), 1)
+    assert.equal((await host.call('stop-room-work', { roomId: 'r1' })).value, true)
+    host.emit('r1', 'user/message', host.say('@Writer next'))
+    const next = relay('next')
+    const repeat = duplicate ? relay('repeat') : undefined
+    await settle(() => !rt.roomInbox.has('r1'))
+    assert.equal(host.agentOf('gb').calls.length, 0)
+    gate.resolve()
+    const [nextResult] = await Promise.all([next, repeat])
+    await until(() => host.agentOf('gb').calls.length === 1)
+    assert.equal([...rt.roomProgress.values()].find(round => round.roomId === 'r1')?.anchor, JSON.parse(nextResult).anchor)
+    host.begin('gb')
+    host.finish('gb', 'done')
+    await until(() => rt.roomRounds('r1').length === 0)
+    assert.equal(rt.roomActive('r1'), false)
+    assert.deepEqual(['ga', 'gb', 'gc'].map(id => host.agentOf(id).calls.length), [0, 1, 0])
+    await rt.ledger.flush('group-r1')
+    const records = readFileSync(join(host.home, 'ledger/group-r1.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(records.filter(row => row.seq !== undefined).map(row => row.text), ['@Tester original', '@Writer next', 'done'])
+    assert.deepEqual(records.filter(row => row.event === 'round').map(row => [row.from, row.to, !!row.stopped]), [[1, 1, true], [2, 3, false]])
+  })
+}
+
+test('a relay after the stopped record takes over before the starting holder is released', async t => {
+  const host = await start(t)
+  const relay = callId => host.tool('group_relay', {}, 'r1', { callId })
+  const gate = Promise.withResolvers()
+  const save = rt.save
+  t.mock.method(rt, 'save', async () => { await gate.promise; return save() }, { times: 1 })
+  host.emit('r1', 'user/message', host.say('@Tester original'))
+  await relay('original')
+  const holder = rt.roomProgress.get('original')
+  assert.equal(holder.starting, true)
+  assert.equal((await host.call('stop-room-work', { roomId: 'r1' })).value, true)
+
+  const stopped = Promise.withResolvers()
+  const append = rt.ledger.append.bind(rt.ledger)
+  let ownerAtAnchor
+  t.mock.method(rt.ledger, 'append', (book, row) => {
+    const result = append(book, row)
+    if (row.stopped) stopped.resolve()
+    if (row.event === 'anchor') ownerAtAnchor = rt.roomProgress.get('original')
+    return result
+  })
+  gate.resolve()
+  await stopped.promise
+  host.emit('r1', 'user/message', host.say('@Writer next'))
+  await relay('next')
+  assert.equal(ownerAtAnchor, holder)
+  await until(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', 'done')
+  await until(() => rt.roomRounds('r1').length === 0)
+  assert.equal(rt.roomActive('r1'), false)
+  assert.deepEqual(['ga', 'gb', 'gc'].map(id => host.agentOf(id).calls.length), [0, 1, 0])
+  await rt.ledger.flush('group-r1')
+  const records = readFileSync(join(host.home, 'ledger/group-r1.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(records.filter(row => row.seq !== undefined).map(row => row.text), ['@Tester original', '@Writer next', 'done'])
+  assert.deepEqual(records.filter(row => row.event === 'round').map(row => [row.from, row.to, !!row.stopped]), [[1, 1, true], [2, 3, false]])
+})
+
+for (const stopAgain of [false, true]) {
+  test(`relays on both sides of a startup stop keep arrival order (second stop: ${stopAgain})`, async t => {
+    const host = await start(t)
+    const relay = callId => host.tool('group_relay', {}, 'r1', { callId })
+    const stop = async () => assert.equal((await host.call('stop-room-work', { roomId: 'r1' })).value, true)
+    const gate = Promise.withResolvers()
+    const save = rt.save
+    t.mock.method(rt, 'save', async () => { await gate.promise; return save() }, { times: 1 })
+    host.emit('r1', 'user/message', host.say('@Tester original'))
+    await relay('original')
+    host.emit('r1', 'user/message', host.say('earlier'))
+    const earlier = relay('earlier')
+    await settle(() => !rt.roomInbox.has('r1'))
+    await stop()
+    host.emit('r1', 'user/message', host.say('@Writer next'))
+    const next = relay('next')
+    await settle(() => !rt.roomInbox.has('r1'))
+    if (stopAgain) await stop()
+    gate.resolve()
+    await Promise.all([earlier, next])
+    if (stopAgain) {
+      await until(() => !rt.roomActive('r1'))
+      await relay('repeat')
+      assert.equal(rt.roomActive('r1'), false)
+      assert.equal(host.agentOf('gb').calls.length, 0)
+      host.emit('r1', 'user/message', host.say('@Writer resume'))
+      await relay('resume')
+    }
+    // The earlier plain message calls the admin, and the later mention calls Writer.
+    await until(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    host.finish('ga', 'admin done')
+    await until(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.finish('gb', 'done')
+    await until(() => rt.roomRounds('r1').length === 0)
+    assert.deepEqual(logLines(host).map(row => row.text), ['@Tester original', 'earlier', '@Writer next', ...(stopAgain ? ['@Writer resume'] : []), 'admin done', 'done'])
+    assert.deepEqual(['ga', 'gb', 'gc'].map(id => host.agentOf(id).calls.length), [1, 1, 0])
+  })
+}
 
 test('a member that cannot be stopped leaves the others stopped and reports the failure', async (t) => {
   const host = await start(t)
@@ -2884,6 +3065,34 @@ test('after a restart a member whose pick-up is still queued keeps its batch wai
   assert.deepEqual(rt.state.roomBatches['k-queued']?.pending, ['b'])
   assert.equal(host.agentOf('r1').calls.length, 0, 'the caller is not woken before the member answers')
 })
+
+for (const stopAgain of [false, true]) {
+  test(`a message after stop during finalization opens the next round unless stopped again (${stopAgain})`, async t => {
+    const host = await start(t)
+    const gate = Promise.withResolvers()
+    t.mock.method(rt, 'goalDrive', () => gate.promise, { times: 1 })
+    const first = host.round('first', host.say('@Tester original'))
+    await settle(() => host.agentOf('gc').calls.length === 1)
+    host.begin('gc')
+    host.finish('gc', 'finished')
+    await settle(() => rt.roomActive('r1') && rt.roomProgress.size === 0)
+    const stop = async () => assert.equal((await host.call('stop-room-work', { roomId: 'r1' })).value, true)
+    await stop()
+    host.emit('r1', 'user/message', host.say('@Writer next'))
+    await host.tool('group_relay', {}, 'r1', { callId: 'next' })
+    if (stopAgain) await stop()
+    assert.equal(host.agentOf('gb').calls.length, 0)
+    gate.resolve()
+    if (!stopAgain) {
+      await settle(() => host.agentOf('gb').calls.length === 1)
+      host.begin('gb')
+      host.finish('gb', 'done')
+    }
+    await settle(() => first() !== undefined && rt.roomRounds('r1').length === 0)
+    assert.equal(rt.roomActive('r1'), false)
+    assert.equal(host.agentOf('gb').calls.length, stopAgain ? 0 : 1)
+  })
+}
 
 // Stop all while a round finishes: what waited on it does not start once it is done.
 test('stopping a group while its round finishes starts nothing afterwards', async (t) => {

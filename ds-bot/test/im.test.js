@@ -1953,6 +1953,43 @@ test('own-chat IM views accept a button answer using the shared view reply path'
   assert.equal(s.rt.state.views.a.id, pending.id)
 })
 
+test('stopping OCR records the IM image origin before the group round exits', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', target: { roomId: 'r1' }, at: 1 }
+  await s.rt.save()
+  await gm(s, 'u1', 'check image')
+  const request = s.prompts.at(-1)
+  const image = { attachmentId: 'im-image', mediaType: 'image/png', width: 1, height: 1 }
+  s.emitEvent('r1', 'turn/start', { turn: 1 })
+  s.emitEvent('r1', 'user/message', { source: { kind: 'user', rpcId: request.requestId }, content: [{ type: 'text', text: 'check image' }, { type: 'image', attachment: image }] })
+  const origin = s.rt.captureImOrigin('r1')
+  assert.equal(origin?.chatKey, 'g1')
+  const entered = Promise.withResolvers()
+  t.mock.method(s.rt, 'imagesForGroup', async (_images, _session, signal) => {
+    entered.resolve()
+    await delay(60000, undefined, { signal })
+    return []
+  })
+  const relay = s.rt.teamTools.find(tool => tool.name === 'group_relay')
+  await relay.execute({}, { agent: s.agentOf('r1'), callId: 'im-image' })
+  await entered.promise
+  const [round] = s.rt.roomRounds('r1')
+  const reports = s.rt.state.roomReports ??= {}
+  const matching = reports.matching = { id: 'matching', roomId: 'r1', botId: 'a', status: 'tracking', imOrigin: { ...origin } }
+  const other = reports.other = { ...matching, id: 'other', imOrigin: { ...origin, chatKey: 'g2' } }
+  const goal = t.mock.method(s.rt, 'goalUserMessage')
+  assert.equal(s.rt.stopRoomRound('r1'), true)
+  await round
+  assert.deepEqual(matching.imOrigin, origin)
+  assert.equal(other.imOriginMixed, true)
+  assert.equal(other.imOrigin, undefined)
+  assert.equal(goal.mock.callCount(), 0)
+  const [line] = s.rt.roomOf('r1').log
+  assert.deepEqual([line.text, line.via, line.images[0].attachmentId], ['check image', 'telegram', image.attachmentId])
+})
+
 test('a member question preserves its unshown lead-in in the room and originating IM group', async (t) => {
   const s = await start()
   t.after(s.stop)
