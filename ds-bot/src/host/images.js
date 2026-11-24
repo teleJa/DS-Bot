@@ -4,7 +4,9 @@
 // prompt cache still hits.
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { OCR_CACHE_MAX, OCR_PROMPT, OCR_RETRY_MS, OCR_TIMEOUT_MS } from './constants.js'
+import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import { withinOcrBudget } from './deepseek-services.js'
+import { CHAT_OCR_TOTAL_MS, CHAT_OCR_ATTEMPT_MS, OCR_CACHE_MAX, OCR_PROMPT, OCR_RETRY_MS, OCR_TIMEOUT_MS } from './constants.js'
 import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { splitRef } from './text.js'
@@ -34,6 +36,8 @@ export function install(rt) {
   // `textOnlyModels` names models whose provider claims image input but rejects it.
   const textOnlyModels = new Set(config.textOnlyModels ?? [])
   const ocrPath = join(home, 'ocr.json')
+  const official = config.ocrProvider !== 'vision-model'
+  let loading
   let ocrCache = null
   let ocrWriting = Promise.resolve()
   const ocrPending = new Map()
@@ -69,7 +73,9 @@ export function install(rt) {
     return undefined
   }
 
-  async function loadOcr() {
+  const loadOcr = () => loading ??= readCache()
+
+  async function readCache() {
     if (ocrCache !== null) return
     try {
       ocrCache = new Map(Object.entries(JSON.parse(await readFile(ocrPath, 'utf8'))))
@@ -91,7 +97,7 @@ export function install(rt) {
   }
 
   // `sessionId` is the Session the reading is for; its usage counts there.
-  async function readImage(attachment, sessionId) {
+  async function readVision(attachment, sessionId, signal) {
     const route = await ocrRoute()
     if (route === undefined) throw new Error('no vision model is available')
     const callOptions = {
@@ -100,9 +106,16 @@ export function install(rt) {
       sessionId,
       messages: rt.tagUsage([{ role: 'user', content: [{ type: 'image', attachment }, { type: 'text', text: OCR_PROMPT }] }], { sessionId, kind: 'image' }),
       maxTokens: 8192,
-      signal: AbortSignal.timeout(OCR_TIMEOUT_MS),
+      signal,
     }
-    const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+    signal.throwIfAborted()
+    let assembler
+    if (official) {
+      assembler = new BlockAssembler()
+      for await (const chunk of ctx.llm.stream(callOptions)) assembler.push(chunk)
+    } else {
+      assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+    }
     const finish = assembler.finish
     if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(finish.failure?.message ?? finish.kind)
     const text = assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
@@ -111,25 +124,68 @@ export function install(rt) {
     return { text, model }
   }
 
-  // Resolves to the cached reading, or to null when the image cannot be read now.
-  async function imageReading(attachment, sessionId) {
+  async function readImage(attachment, sessionId, signal, total) {
     const id = String(attachment.attachmentId)
-    if (ocrCache.has(id)) return ocrCache.get(id)
+    const deadline = Date.now() + CHAT_OCR_TOTAL_MS
+    let rateLimited = false
+    let reading = null
+    if (official && rt.recognizeImage) {
+      // Includes attachment I/O and queue time. Leave the last 25s for vision.
+      const budget = AbortSignal.any([signal, AbortSignal.timeout(CHAT_OCR_TOTAL_MS - CHAT_OCR_ATTEMPT_MS)])
+      try {
+        reading = await withinOcrBudget(budget, async () => {
+          const { ref, data } = await ctx.get('attachments').readImage(attachment, budget)
+          budget.throwIfAborted()
+          return rt.recognizeImage(data, ref.mediaType, ref.name, { signal: budget, deadline, onRateLimit: () => { rateLimited = true } })
+        })
+      } catch { /* An unavailable attachment or expired official budget goes to vision. */ }
+    }
+    const officialSuccess = reading !== null
+    if (!reading) {
+      const vision = AbortSignal.any([signal, AbortSignal.timeout(official ? CHAT_OCR_ATTEMPT_MS : OCR_TIMEOUT_MS)])
+      try { reading = await withinOcrBudget(vision, () => readVision(attachment, sessionId, vision)) }
+      catch { reading = null }
+    }
+    if (!total.aborted) signal.throwIfAborted()
+    if (reading) {
+      ocrFailed.delete(id)
+      if (officialSuccess || !rateLimited) {
+        ocrCache.set(id, reading)
+        saveOcr()
+      }
+    } else if (!rateLimited) {
+      ocrFailed.set(id, { at: Date.now() })
+      rt.warn('ds-bot: could not read image %s', id)
+    }
+    return reading
+  }
+
+  async function imageReading(attachment, sessionId, callerSignal) {
+    callerSignal?.throwIfAborted()
+    const id = String(attachment.attachmentId)
+    const cached = ocrCache.get(id)
+    if (cached && (official || cached.model !== 'DeepSeek OCR')) return cached
     const failed = ocrFailed.get(id)
     if (failed && Date.now() - failed.at < OCR_RETRY_MS) return null
-    if (!ocrPending.has(id)) {
-      ocrPending.set(id, readImage(attachment, sessionId).then((reading) => {
-        ocrCache.set(id, reading)
-        ocrFailed.delete(id)
-        saveOcr()
-        return reading
-      }, (error) => {
-        rt.warn('ds-bot: could not read image %s: %s', id, error)
-        ocrFailed.set(id, { at: Date.now() })
-        return null
-      }).finally(() => ocrPending.delete(id)))
+    let entry = ocrPending.get(id)
+    if (!entry) {
+      const controller = new AbortController()
+      const total = AbortSignal.timeout(official ? CHAT_OCR_TOTAL_MS : OCR_TIMEOUT_MS)
+      const signal = AbortSignal.any([controller.signal, total, ...(rt.chatOcrLifetime ? [rt.chatOcrLifetime] : [])])
+      entry = { controller, users: 0 }
+      ocrPending.set(id, entry)
+      entry.promise = readImage(attachment, sessionId, signal, total).finally(() => {
+        if (ocrPending.get(id) === entry) ocrPending.delete(id)
+      })
     }
-    return ocrPending.get(id)
+    entry.users++
+    try { return await (callerSignal ? withinOcrBudget(callerSignal, () => entry.promise) : entry.promise) }
+    finally {
+      if (--entry.users === 0 && ocrPending.get(id) === entry) {
+        ocrPending.delete(id)
+        entry.controller.abort()
+      }
+    }
   }
 
   const imageLabel = attachment => (attachment.name
@@ -209,10 +265,10 @@ export function install(rt) {
   // Members read the group as text, so a picture posted there reaches every member,
   // vision model or not, as its reading; the image block itself also rides with the
   // prompt for members whose model or tools can inspect it directly.
-  async function imagesForGroup(attachments, sessionId) {
+  async function imagesForGroup(attachments, sessionId, signal) {
     await loadOcr()
     return Promise.all(attachments.map(async (attachment) => {
-      const reading = await imageReading(attachment, sessionId)
+      const reading = await imageReading(attachment, sessionId, signal)
       const label = imageLabel(attachment)
       const path = imagePath(attachment)
       const saved = path === undefined ? '' : ` (read-only copy saved at ${JSON.stringify(path)})`
@@ -226,7 +282,7 @@ export function install(rt) {
     }))
   }
 
-  async function withImagesAsText(messages, sessionId) {
+  async function withImagesAsText(messages, sessionId, signal) {
     await loadOcr()
     const images = new Map()
     for (const message of messages) {
@@ -235,7 +291,7 @@ export function install(rt) {
         if (block?.type === 'image' && !block.offloaded) images.set(String(block.attachment.attachmentId), block.attachment)
       }
     }
-    const readings = new Map(await Promise.all([...images].map(async ([id, attachment]) => [id, await imageReading(attachment, sessionId)])))
+    const readings = new Map(await Promise.all([...images].map(async ([id, attachment]) => [id, await imageReading(attachment, sessionId, signal)])))
     const team = isTeamSession(sessionId)
     return messages.map(message => (liveImages(message)
       ? {
@@ -260,7 +316,7 @@ export function install(rt) {
         yield* hinted === incoming ? next() : ctx.llm.stream({ ...options, messages: hinted })
         return
       }
-      yield* ctx.llm.stream({ ...options, messages: await withImagesAsText(hinted, options.sessionId) })
+      yield* ctx.llm.stream({ ...options, messages: await withImagesAsText(hinted, options.sessionId, options.signal) })
     })()
   })
 

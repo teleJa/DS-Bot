@@ -60,7 +60,7 @@ test('image OCR retries transient TRANSPORT failures instead of caching a 2-minu
   }
   const rt = {
     ctx,
-    config: {},
+    config: { ocrProvider: 'vision-model' },
     home,
     warn: () => {},
     catalog: async () => [{ ref: 'deepseek-account/deepseek-flash', name: 'DeepSeek-V4.1-Flash', input: ['text', 'image'] }],

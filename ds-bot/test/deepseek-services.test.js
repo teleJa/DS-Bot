@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
+import { install as installImages } from '../src/host/images.js'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { install, normalizeServices } from '../src/host/deepseek-services.js'
@@ -868,4 +870,189 @@ test('servicesStatus keeps speech.ready synchronized with key changes and pre-ab
   ctl.abort(new Error('cancelled'))
   await assert.rejects(() => rt.deepseekEndpoint('deepseek-synthesize', { text: 'hi' }, ctl.signal), /cancelled/)
   assert.equal(calls.length, 0)
+})
+
+function chatImages(t, { token = 'account', keys, profile, vision = 'vision result', mediaType = 'image/png' } = {}) {
+  const attachment = { attachmentId: 'sha256:image', name: 'screen.png', mediaType }
+  const attachments = { readImage: async ref => ({ ref, data: Uint8Array.of(1) }) }
+  const { rt, ctx } = setup({ keys, profile, attachments, sessions: { bot1: 'bot1' }, prefs: { deepseekServices: { ocr: true } } })
+  const calls = { vision: 0, reject: [] }
+  const account = {
+    resolveToken: async endpoint => { assert.equal(endpoint, 'https://api.deepseek.com/v1/tools/ocr'); return token },
+    rejectToken: async rejected => { calls.reject.push(rejected) },
+  }
+  const get = ctx.get
+  ctx.get = name => name === 'deepseekAccount' ? account : get(name)
+  ctx.llm.resolveModelInfo = async () => ({ inputModalities: ['image'] })
+  ctx.llm.stream = async function* () {
+    calls.vision++
+    if (vision) yield { type: 'text-delta', index: 0, text: vision }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  rt.home = mkdtempSync(join(tmpdir(), 'chat-image-ocr-'))
+  t.after(() => rmSync(rt.home, { recursive: true, force: true }))
+  Object.assign(rt, { config: {}, catalog: async () => [{ ref: 'vision/model', input: ['image'] }], defaultRef: () => 'vision/model', tagUsage: messages => messages })
+  installImages(rt)
+  return { rt, attachment, calls, read: () => rt.imagesForGroup([attachment], 'bot1') }
+}
+
+const recognized = () => json({ pages: [{ text: '截图中的订单号 A1234，订单已付款，等待仓库发货。', finish_reason: 'stop' }] })
+
+for (const [label, pages, useVision] of [
+  ['photo caption # 1', [{ text: '# 1' }], true],
+  ['19 non-whitespace code points', [{ text: '𠮷 \n\u3000'.repeat(19) }], true],
+  ['20 non-whitespace code points across pages', [{ text: '𠮷'.repeat(10) }, { text: '𠮷'.repeat(10) }], false],
+  ['20 symbols without a letter or number', [{ text: '#'.repeat(20) }], true],
+  ['one Unicode number among 20 characters', [{ text: '#'.repeat(19) + '٣' }], false],
+  ['a truncated second page', [{ text: '文'.repeat(20) }, { text: '字', finish_reason: 'length' }], true],
+]) {
+  test(`chat OCR routes ${label} to ${useVision ? 'vision' : 'official text'}`, async t => {
+    const { read, calls } = chatImages(t)
+    const fetches = stubFetch(t, () => json({ pages }))
+    const [note] = await read()
+    assert.ok(note.includes(useVision ? 'vision result' : pages.map(page => page.text).join('\n\n')))
+    assert.equal(fetches.length, 1)
+    assert.equal(calls.vision, useVision ? 1 : 0)
+  })
+}
+
+test('chat OCR shares eight slots with API-key documents, deduplicates and persists; vision-only rollback bypasses official readings', async t => {
+  const { rt, attachment, calls, read } = chatImages(t, { keys: { DEEPSEEK_API_KEY: 'document-key' } })
+  let active = 0
+  let peak = 0
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const fetches = stubFetch(t, async (url, init) => {
+    assert.equal(String(url), 'https://api.deepseek.com/v1/tools/ocr')
+    assert.equal(init.redirect, 'error')
+    assert.deepEqual([...init.body.keys()].sort(), ['file', 'purpose'])
+    peak = Math.max(peak, ++active)
+    await gate
+    active--
+    return recognized()
+  })
+  const document = readTool(rt).execute({ attachment_id: attachment.attachmentId, purpose: 'rich_layout_recognition' }, exec(sessionWithImage(attachment.attachmentId)))
+  const ten = Array.from({ length: 10 }, (_, i) => ({ ...attachment, attachmentId: i ? `img${i}` : attachment.attachmentId }))
+  const group = rt.imagesForGroup(ten, 'g1')
+  const duplicate = read()
+  try {
+    for (let i = 0; active < 8 && i < 100; i++) await delay(5)
+    assert.equal(active, 8)
+  } finally { release() }
+  await Promise.all([document, group, duplicate])
+  assert.equal(peak, 8)
+  assert.equal(fetches.length, 11)
+  const manual = fetches.filter(({ init }) => init.headers.authorization === 'Bearer document-key')
+  assert.equal(manual.length, 1)
+  assert.equal(manual[0].init.body.get('purpose'), 'rich_layout_recognition')
+  assert.equal(fetches.filter(({ init }) => init.headers['x-dsh-auth-token'] === 'account' && !init.headers.authorization).length, 10)
+  assert.equal(calls.vision, 0)
+  let cache
+  for (let i = 0; i < 100; i++) {
+    try { cache = JSON.parse(readFileSync(join(rt.home, 'ocr.json'), 'utf8')) } catch {}
+    if (Object.keys(cache ?? {}).length === 10) break
+    await delay(5)
+  }
+  assert.equal(cache[attachment.attachmentId].model, 'DeepSeek OCR')
+  installImages(rt)
+  assert.match((await read())[0], /DeepSeek OCR/)
+  rt.config.ocrProvider = 'vision-model'
+  installImages(rt)
+  assert.match((await read())[0], /vision result/)
+  assert.equal(calls.vision, 1)
+  assert.equal(fetches.length, 11)
+})
+
+for (const [label, statuses, expectedFetch, expectedVision] of [
+  ['empty', [204], 1, 1], ['408', [408], 1, 1], ['401', [401], 1, 1], ['402', [402], 1, 1],
+  ['500 then success', [500, 200], 2, 0], ['429 then success', [429, 200], 2, 0],
+  ['persistent 500', [500], 2, 1], ['persistent 429', [429], 4, 2],
+]) {
+  test(`chat OCR ${label} selects the expected retry and cache policy`, async t => {
+    const { read, calls } = chatImages(t)
+    let index = 0
+    const fetches = stubFetch(t, () => {
+      const status = statuses[Math.min(index++, statuses.length - 1)]
+      if (status === 204) return json({ pages: [{ text: '' }] })
+      if (status === 200) return recognized()
+      return new Response(null, { status, headers: { 'Retry-After': '0' } })
+    })
+    for (let i = 0; i < 2; i++) assert.match((await read())[0], expectedVision ? /vision result/ : /A1234/)
+    assert.equal(fetches.length, expectedFetch)
+    assert.equal(calls.vision, expectedVision)
+    assert.deepEqual(calls.reject, label === '401' ? ['account'] : [])
+  })
+}
+
+test('chat OCR aborts a hanging upload at its real 25s deadline and uses vision once', async t => {
+  const { read, calls } = chatImages(t)
+  const fetches = stubFetch(t, (_url, init) => delay(60_000, null, { signal: init.signal }))
+  const start = Date.now()
+  assert.match((await read())[0], /vision result/)
+  assert.ok(Date.now() - start >= 24_900 && Date.now() - start < 55_000)
+  assert.equal(fetches.length, 1)
+  assert.equal(calls.vision, 1)
+})
+
+test('chat OCR validates bytes and MIME, uses only the official API key when signed out', async t => {
+  const { rt, read } = chatImages(t, { token: null, keys: { DEEPSEEK_API_KEY: 'official' } })
+  const fetches = stubFetch(t, () => recognized())
+  const options = { signal: new AbortController().signal, deadline: Date.now() + 55_000 }
+  for (const [bytes, mime] of [[new Uint8Array(100 * 1024 * 1024 + 1), 'image/png'], [Uint8Array.of(1), 'application/pdf']]) {
+    assert.equal(await rt.recognizeImage(bytes, mime, 'file', options), null)
+  }
+  assert.equal(fetches.length, 0)
+  assert.match((await read())[0], /DeepSeek OCR/)
+  assert.deepEqual(fetches[0].init.headers, { authorization: 'Bearer official' })
+})
+
+test('chat OCR cools dual failures for 15s except rate limits', async t => {
+  const { read, calls } = chatImages(t, { vision: '' })
+  let status = 429
+  const fetches = stubFetch(t, () => new Response(null, { status, headers: { 'Retry-After': '0' } }))
+  await read()
+  status = 408
+  await read()
+  await read()
+  assert.equal(fetches.length, 3)
+  assert.equal(calls.vision, 2)
+  const current = Date.now()
+  t.mock.method(Date, 'now', () => current + 15_001)
+  await read()
+  assert.equal(fetches.length, 4)
+  assert.equal(calls.vision, 3)
+})
+
+test('one cancelled OCR reader leaves a shared request live, while a cancelled queued image never uploads', async t => {
+  const { rt, attachment, calls } = chatImages(t)
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const fetches = stubFetch(t, async () => { await gate; return recognized() })
+  const active = Array.from({ length: 8 }, (_, i) => ({ ...attachment, attachmentId: `active-${i}` }))
+  const group = rt.imagesForGroup(active, 'g1')
+  try {
+    for (let i = 0; fetches.length < 8 && i < 100; i++) await delay(5)
+    assert.equal(fetches.length, 8)
+    const controller = new AbortController()
+    const cancelled = rt.imagesForGroup([active[0], attachment], 'g2', controller.signal)
+    await delay(5)
+    controller.abort()
+    await assert.rejects(cancelled, { name: 'AbortError' })
+  } finally { release() }
+  assert.equal((await group).length, 8)
+  assert.equal(fetches.length, 8)
+  assert.equal(calls.vision, 0)
+  await rt.imagesForGroup([attachment], 'g3')
+  assert.equal(fetches.length, 9)
+})
+
+test('signed-out account with a gateway credential or no credentials goes directly to vision', async t => {
+  const fetches = stubFetch(t, () => recognized())
+  for (const options of [{}, { keys: { DEEPSEEK_API_KEY: 'gateway' }, profile: { baseURL: 'https://gateway.example' } }]) {
+    const { read, calls } = chatImages(t, { token: null, ...options })
+    await read()
+    await read()
+    assert.equal(calls.vision, 1)
+  }
+  assert.equal(fetches.length, 0)
 })
