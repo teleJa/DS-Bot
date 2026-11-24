@@ -3400,6 +3400,41 @@ test('concurrent post_to_group posts do not leak the second opening post as a re
   assert.doesNotMatch(report, /第二个并发任务/, 'second opening post must not appear as a reply to the first report')
 })
 
+test('stopping group OCR settles a tracking report while another member is still cancelling', async (t) => {
+  const interrupted = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const host = await start(t, {}, {
+    subagents: { interrupt: async childId => { interrupted.resolve(childId); await release.promise } },
+  })
+  host.emit('gc', 'subagent/catalog', { childId: 'slow-child', label: 'Slow child', mode: 'continuable' })
+  const reading = Promise.withResolvers()
+  t.mock.method(rt, 'imagesForGroup', async (_images, _session, signal) => {
+    reading.resolve()
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    return []
+  })
+  const image = host.say('check image')
+  image.content.push({ type: 'image', attachment: { attachmentId: 'image', mediaType: 'image/png', width: 1, height: 1 } })
+  host.round('image-round', image)
+  await reading.promise
+  const reports = rt.state.roomReports ??= {}
+  const report = reports.pending = { id: 'pending', roomId: 'r1', botId: 'a', ids: ['b'], status: 'tracking', fromSeq: 1, at: Date.now() }
+  await rt.settleRoomReports('r1')
+  assert.equal(reports.pending, report)
+  const stopping = host.call('stop-room-work', { roomId: 'r1' })
+  try {
+    assert.equal(await interrupted.promise, 'slow-child')
+    await settle(() => host.agentOf('a').calls.length === 1)
+    assert.equal(text(host.agentOf('a').calls[0]).split('\n').slice(1).join('\n'), 'Work in "Ops" was stopped before finishing.')
+    assert.equal(report.stopped, true)
+    assert.equal(reports.pending, undefined)
+  } finally {
+    release.resolve()
+    assert.equal((await stopping).ok, true)
+  }
+  assert.equal(host.agentOf('a').calls.length, 1)
+})
+
 test('roomRelayDiscarded ignores part-switch inbox moves and only settles genuine discards on the current room Session (#1894)', async (t) => {
   const host = await start(t)
   const room = rt.roomOf('r1')

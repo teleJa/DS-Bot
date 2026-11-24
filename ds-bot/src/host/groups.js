@@ -2177,6 +2177,7 @@ export function install(rt) {
     if (signal.aborted) {
       for (const post of posts) if (post.batchEnd) closeBatch(post.batch)
       rt.ledger.append(bookOf(room.id), { event: 'round', from: startSeq, to: room.seq, passed: [], failed: [], stopped: true, time: Date.now() })
+      recordRoundOnReports(room, { passed: [], failed: [], slots: [] }, { aborted: true })
       holder.settle() // Wake relays already waiting on startup before the holder releases the room.
       return
     }
