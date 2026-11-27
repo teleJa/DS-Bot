@@ -49562,10 +49562,14 @@ function changesActions({ current: current2, listed, navigate, revision, sidebar
       sheet(changes);
       return;
     }
+    let navigating = false;
     const fallback = () => {
       if (generation !== request) return;
       cancel();
-      if (revision() === navigation && current2() === from) sheet(changes);
+      const main = current2();
+      if (revision() !== navigation || main && main !== from && main !== sessionId) return;
+      if (navigating) navigate(from);
+      sheet(changes);
     };
     timeout = setTimeout(fallback, 6e3);
     let exists = false;
@@ -49597,25 +49601,30 @@ function changesActions({ current: current2, listed, navigate, revision, sidebar
       }
     }
     const address = `dsh-resource://changes-review/session/${encodeURIComponent(sessionId)}/${changes.seq}/${changes.turn}`;
+    if (from !== sessionId) {
+      navigating = true;
+      try {
+        navigate(sessionId);
+      } catch {
+        fallback();
+        return;
+      }
+    }
     const attempt = () => {
-      if (revision() !== navigation || current2() !== from) {
+      const main = current2();
+      if (revision() !== navigation || main && main !== from && main !== sessionId) {
         cancel();
         return;
       }
-      const column = sidebar();
       if (!canOpen()) {
         fallback();
         return;
       }
+      const column = sidebar();
+      if (main !== sessionId || column.mounted && column.mounted.getSnapshot() !== sessionId) return;
       try {
-        if (from === sessionId) column.openResource(address);
-        else {
-          column.openResourceIn(sessionId, address);
-          if (!column.tabsIn(sessionId).some((tab) => tab.contentId === address)) return;
-          navigate(sessionId);
-        }
-        cancel();
-        return;
+        column.openResource(address);
+        if (!navigating || column.tabsIn(sessionId).some((tab) => tab.contentId === address)) cancel();
       } catch {
       }
     };

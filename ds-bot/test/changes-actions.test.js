@@ -5,12 +5,13 @@ import { changesPatch } from '../src/shared/changes-patch.js'
 
 const changes = { sessionId: 'member', seq: 13, turn: 2 }
 const address = 'dsh-resource://changes-review/session/member/13/2'
-function setup({ listed = true, column } = {}) {
+function setup({ listed = true, column, onNavigate, retain } = {}) {
   const opened = [], sheets = []
+  let current = 'group'
   const actions = changesActions({
-    current: () => 'group', listed: () => listed, revision: () => 0,
-    navigate: id => opened.push(id), sidebar: () => column,
-    sheet: value => sheets.push(value), available: async () => true, notice: assert.fail,
+    current: () => current, listed: () => listed, revision: () => 0,
+    navigate(id) { opened.push(id); current = id; onNavigate?.(id) }, sidebar: () => column, retain,
+    sheet(value) { assert.equal(current, 'group'); sheets.push(value) }, available: async () => true, notice: assert.fail,
   })
   return { actions, sheets, opened }
 }
@@ -43,13 +44,36 @@ test('an unmounted member column times out in the original group', async t => {
   t.mock.timers.tick(5999); assert.deepEqual(sheets, [])
   t.mock.timers.tick(1); assert.deepEqual(sheets, [changes])
   column.tabsIn = () => [{ contentId: address }]
-  t.mock.timers.tick(6000); assert.deepEqual(opened, [])
+  t.mock.timers.tick(6000); assert.deepEqual(opened, ['member', 'group'])
 })
 
-test('a live member opens the review tab before switching to its session', async () => {
+test('a live member opens the review tab in its own session', async () => {
   const tabs = []
-  const column = { openResource: assert.fail, openResourceIn(id, contentId) { assert.equal(id, 'member'); tabs.push({ contentId }) }, tabsIn: () => tabs }
+  const column = { openResource(contentId) { tabs.push({ contentId }) }, tabsIn: () => tabs }
   const { actions, opened, sheets } = setup({ column })
   await actions.openChanges(changes)
+  assert.deepEqual(tabs, [{ contentId: address }]); assert.deepEqual(opened, ['member']); assert.deepEqual(sheets, [])
+})
+
+test('a never-opened member receives its first review tab only after its view adopts the sidebar', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const events = [], tabs = []
+  let mounted = 'group'
+  const column = {
+    mounted: { getSnapshot: () => mounted },
+    openResource(contentId) {
+      assert.equal(mounted, 'member')
+      events.push('open'); tabs.push({ contentId })
+    },
+    tabsIn: id => id === mounted ? tabs : [],
+  }
+  const { actions, opened, sheets } = setup({ column,
+    retain() { events.push('retain'); return { ready: Promise.resolve(), release() { events.push('release') } } },
+    onNavigate(id) { events.push('navigate'); setTimeout(() => { mounted = id; events.push('mount') }, 150) },
+  })
+  await actions.openChanges(changes)
+  assert.deepEqual(events, ['retain', 'navigate'])
+  t.mock.timers.tick(150); t.mock.timers.tick(100)
+  assert.deepEqual(events, ['retain', 'navigate', 'mount', 'open', 'release'])
   assert.deepEqual(tabs, [{ contentId: address }]); assert.deepEqual(opened, ['member']); assert.deepEqual(sheets, [])
 })
