@@ -1,6 +1,7 @@
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { NotificationWatcher } from './notifications.js'
 import { createPortal } from 'react-dom'
+import { ChangesReview } from './changes-review.js'
 import { CommandPalette } from './palette.js'
 import { GroupSearch } from './group-search.js'
 import { NewChat } from './new-chat.js'
@@ -86,6 +87,10 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
       reset: `${roster.byId[pane.id]?.id ?? roster.roomsById[pane.id]?.id ?? pane.id}:${pane.view}:${pane.tab ?? ''}:${pane.side ?? ''}:${pane.task?.botId ?? ''}:${pane.task?.taskId ?? ''}`,
       onDismiss: () => actions.closePanel?.(), actions,
     }, createPortal(h(BotPanel, { pane, leaving: shown === null, room: layout.room, overlay: layout.panel === 'overlay', roster, actions, useSessions, useSessionStatus, useActivity, useWork, useComputer, useBrowserTabs, useBrowserPages, useBrowserHolds }), document.body)) : null,
+    ui.changes ? h(OverlayBoundary, {
+      name: 'changes', reset: `${ui.changes.sessionId}:${ui.changes.seq}`,
+      onDismiss: actions.closeChanges, actions,
+    }, createPortal(h(ChangesReview, { key: `${ui.changes.sessionId}:${ui.changes.seq}`, changes: ui.changes, paneLeft: layout.column, actions }), document.body)) : null,
     ui.newChat ? h(OverlayBoundary, {
       name: 'new-chat', reset: `${ui.newChat}:${ui.newChatSection ?? ''}`,
       onDismiss: () => (actions.closeNewChat ?? actions.closeOverlay)?.(), actions,
